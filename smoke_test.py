@@ -34,10 +34,9 @@ def main() -> int:
     assert qwen4_model_py.exists(), f"Missing {qwen4_model_py}"
     qwen4_src = qwen4_model_py.read_text(encoding="utf-8", errors="ignore")
     assert "ple_offload" in qwen4_src, "Missing Qwen4 PLE offload support"
-    server_args_py = Path("/opt/sglang/python/sglang/srt/server_args.py")
-    assert server_args_py.exists(), f"Missing {server_args_py}"
-    assert "dflash" in server_args_py.read_text(encoding="utf-8", errors="ignore").lower(), "Missing DFlash2 support"
-    print("[OK] SGLang PR #55246    : Qwen4Exp model + PLE offload + DFlash2 verified")
+    dflash_files = list(Path("/opt/sglang/python/sglang/srt/speculative").glob("*dflash*"))
+    assert dflash_files, "Missing DFlash2 speculative decoding modules"
+    print(f"[OK] SGLang PR #55246    : Qwen4Exp + PLE offload + DFlash2 ({len(dflash_files)} modules)")
 
     gw = Path(__file__).resolve().parent / "server_6006.py"
     assert gw.exists(), f"Missing {gw}"
