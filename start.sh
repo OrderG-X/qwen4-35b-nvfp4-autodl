@@ -24,6 +24,7 @@ export QWEN4_BACKEND_LOG="$LOG_DIR/backend.log"
 export QWEN4_SGLANG_LOG="$QWEN4_BACKEND_LOG"
 export QWEN4_BACKEND_PID_FILE="/tmp/qwen4_backend.pid"
 export QWEN4_MODE_STATE_FILE="/tmp/qwen4_strata_mode.txt"
+export QWEN4_CTX_STATE_FILE="/tmp/qwen4_strata_ctx.txt"
 export CUDA_HOME="/usr/local/cuda"
 export PATH="/root/miniconda3/bin:/usr/local/cuda/bin:$PATH"
 # 预编译 SM120 JIT 缓存路径（SGLang 模式跳过 10 分钟编译）
@@ -80,12 +81,11 @@ VRAM_MB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | he
 HOST_RAM_GB=$(free -g | awk '/^Mem:/ {print $2}')
 echo ">>> 检测到硬件: $GPU_NAME | 显存=${VRAM_MB}MiB | 内存=${HOST_RAM_GB}GB | 引擎=$QWEN4_ENGINE"
 
-# 1. 生成 Strata 3 份预设配置（支持 6006 网页一键热切）
+# 1. 生成 Strata 3 份预设配置（支持 6006 网页一键热切模式与 256K/1M 上下文）
 if [ "$QWEN4_ENGINE" = "strata" ]; then
-    MAX_CTX="${QWEN4_MAX_CTX:-65536}"
-    if [ "$VRAM_MB" -ge 80000 ]; then
-        MAX_CTX="${QWEN4_MAX_CTX:-131072}"
-    fi
+    MAX_CTX="${QWEN4_MAX_CTX:-262144}"
+    export QWEN4_MAX_CTX="$MAX_CTX"
+    echo "$MAX_CTX" > "$QWEN4_CTX_STATE_FILE"
     cat > /opt/qwen4-app/strata-loop-t2.json << EOF
 {
   "arch": "qwen4exp_q4_lite",

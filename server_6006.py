@@ -28,6 +28,8 @@ MODE_STATE_FILE = Path(os.environ.get("QWEN4_MODE_STATE_FILE", "/tmp/qwen4_strat
 STRATA_ROOT = Path(os.environ.get("QWEN4_STRATA_ROOT", "/opt/strata"))
 STRATA_ENGINE_DIR = STRATA_ROOT / "engine" / "strata-q4-lite"
 STRATA_CONFIG_DIR = Path(os.environ.get("QWEN4_STRATA_CONFIG_DIR", "/opt/qwen4-app"))
+CTX_STATE_FILE = Path(os.environ.get("QWEN4_CTX_STATE_FILE", "/tmp/qwen4_strata_ctx.txt"))
+ALLOWED_CTXS = (65536, 262144, 1048576)
 PORT = int(os.environ.get("QWEN4_GATEWAY_PORT", "6006"))
 
 STRATA_MODES = {
@@ -67,6 +69,24 @@ def _current_mode() -> str:
     except Exception:
         pass
     return os.environ.get("QWEN4_STRATA_MODE", "loop_t2")
+
+
+def _current_ctx() -> int:
+    if ENGINE_TYPE != "strata":
+        return 32768
+    try:
+        c = int(CTX_STATE_FILE.read_text().strip())
+        if c in ALLOWED_CTXS:
+            return c
+    except Exception:
+        pass
+    try:
+        c = int(os.environ.get("QWEN4_MAX_CTX", "262144"))
+        if c in ALLOWED_CTXS:
+            return c
+    except Exception:
+        pass
+    return 262144
 
 
 def _child_pids(ppid: int) -> list[int]:
@@ -120,17 +140,30 @@ def _stop_backend_by_pidfile() -> None:
     BACKEND_PID_FILE.unlink(missing_ok=True)
 
 
-def _start_strata_mode(mode: str) -> int:
+def _start_strata_mode(mode: str, max_ctx: int | None = None) -> int:
     spec = STRATA_MODES[mode]
     cfg_path = STRATA_CONFIG_DIR / spec["config"]
     if not cfg_path.is_file():
         raise FileNotFoundError(f"缺少配置文件: {cfg_path}")
 
+    target_ctx = max_ctx if max_ctx in ALLOWED_CTXS else _current_ctx()
+    cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    args = list(cfg_data.get("args") or [])
+    if "--max-ctx" in args:
+        idx = args.index("--max-ctx")
+        if idx + 1 < len(args):
+            args[idx + 1] = str(target_ctx)
+    else:
+        args.extend(["--max-ctx", str(target_ctx)])
+    cfg_data["args"] = args
+    runtime_cfg = Path(f"/tmp/qwen4-strata-active-{mode}-{target_ctx}.json")
+    runtime_cfg.write_text(json.dumps(cfg_data, ensure_ascii=False, indent=2), encoding="utf-8")
+
     cmd = [
         str(STRATA_ROOT / "python" / "bin" / "python"),
         "-m", "serve.server",
         "--engine", "strata",
-        "--config", str(cfg_path),
+        "--config", str(runtime_cfg),
         "--host", "127.0.0.1",
         "--port", "30000",
     ]
@@ -157,6 +190,7 @@ def _start_strata_mode(mode: str) -> int:
     )
     BACKEND_PID_FILE.write_text(str(proc.pid))
     MODE_STATE_FILE.write_text(mode)
+    CTX_STATE_FILE.write_text(str(target_ctx))
     return proc.pid
 
 
@@ -201,7 +235,7 @@ def _tail_log(n: int = 18) -> str:
 @app.get("/api/state")
 async def api_state():
     ready = False
-    max_ctx = 65536 if ENGINE_TYPE == "strata" else 32768
+    max_ctx = _current_ctx() if ENGINE_TYPE == "strata" else 32768
     model_name = SERVED_MODEL
     if not _switching:
         try:
@@ -249,9 +283,18 @@ async def switch_mode(request: Request):
         body = await request.json()
     except Exception:
         return JSONResponse({"error": "无效 JSON"}, status_code=400)
-    target = str(body.get("mode", "")).strip()
+    target = str(body.get("mode", "") or _current_mode()).strip()
     if target not in STRATA_MODES:
         return JSONResponse({"error": f"不支持的模式: {target}"}, status_code=400)
+    raw_ctx = body.get("max_ctx")
+    target_ctx = _current_ctx()
+    if raw_ctx is not None:
+        try:
+            target_ctx = int(raw_ctx)
+        except Exception:
+            return JSONResponse({"error": f"无效上下文长度: {raw_ctx}"}, status_code=400)
+        if target_ctx not in ALLOWED_CTXS:
+            return JSONResponse({"error": f"仅支持上下文档位: {ALLOWED_CTXS}"}, status_code=400)
 
     if _switch_lock.locked():
         return JSONResponse({"error": "正在切换模式中，请稍候"}, status_code=409)
@@ -260,8 +303,8 @@ async def switch_mode(request: Request):
         _switching = True
         try:
             await asyncio.to_thread(_stop_backend_by_pidfile)
-            pid = await asyncio.to_thread(_start_strata_mode, target)
-            return {"ok": True, "mode": target, "pid": pid}
+            pid = await asyncio.to_thread(_start_strata_mode, target, target_ctx)
+            return {"ok": True, "mode": target, "max_ctx": target_ctx, "pid": pid}
         except Exception as e:
             return JSONResponse({"error": str(e)}, status_code=500)
         finally:
@@ -425,10 +468,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <span id="speedPill" class="pill speed" style="display:none;">0 tok/s</span>
   </div>
   <div class="controls">
-    <select id="backendModeSel" title="切换后端引擎预设（约 15 秒无痛切换）" style="display:none;" onchange="onSwitchBackendMode()">
+    <select id="backendModeSel" title="切换后端引擎预设（约 12 秒无痛切换）" style="display:none;" onchange="onSwitchBackendMode()">
       <option value="loop_t2">🧠 外挂 Loop T=2 (推荐)</option>
       <option value="mtp">⚡ 飙速 MTP (235 tok/s)</option>
       <option value="loop_t3">🔥 深度 Loop T=3</option>
+    </select>
+    <select id="ctxSel" title="切换上下文长度（约 12 秒重载，按需动态占显存）" style="display:none;" onchange="onSwitchBackendMode()">
+      <option value="262144" selected>上下文: 256K (默认)</option>
+      <option value="1048576">上下文: 1M (100万)</option>
+      <option value="65536">上下文: 64K (省显存)</option>
     </select>
     <select id="loopReqSel" title="单次请求实时热切（零重启）" style="display:none;">
       <option value="auto" selected>外挂: 智能双切 (推荐)</option>
@@ -513,26 +561,32 @@ function applyStateUI(d) {
   const modePill = document.getElementById("modePill");
   const banner = document.getElementById("bootBanner");
   const modeSel = document.getElementById("backendModeSel");
+  const ctxSel = document.getElementById("ctxSel");
   const loopSel = document.getElementById("loopReqSel");
   const imgBtn = document.getElementById("imgBtn");
 
   imgBtn.style.display = d.vision_ready ? "inline-block" : "none";
   if (d.can_switch) {
     modeSel.style.display = "inline-block";
+    ctxSel.style.display = "inline-block";
     if (document.activeElement !== modeSel) modeSel.value = d.mode;
+    if (document.activeElement !== ctxSel && d.max_context) ctxSel.value = String(d.max_context);
     modeSel.disabled = !!d.switching;
+    ctxSel.disabled = !!d.switching;
   } else {
     modeSel.style.display = "none";
+    ctxSel.style.display = "none";
   }
 
+  const ctxLabel = (d.max_context || 262144) >= 1048576 ? "1M" : (Math.round((d.max_context || 262144) / 1024) + "K");
   const isLoop = d.loop_passes && d.loop_passes >= 2;
   loopSel.style.display = isLoop ? "inline-block" : "none";
   if (isLoop) {
     loopSel.options[1].text = `外挂: 强制循环 (T=${d.loop_passes})`;
-    modePill.textContent = `🧠 Loop T=${d.loop_passes} · ${Math.round((d.max_context||65536)/1024)}K`;
+    modePill.textContent = `🧠 Loop T=${d.loop_passes} · ${ctxLabel}`;
     modePill.style.display = "inline-block";
   } else if (d.mode === "mtp") {
-    modePill.textContent = `⚡ MTP 极速 · ${Math.round((d.max_context||65536)/1024)}K`;
+    modePill.textContent = `⚡ MTP 极速 · ${ctxLabel}`;
     modePill.style.display = "inline-block";
   } else {
     modePill.textContent = `🔥 SGLang NVFP4 + DFlash2`;
@@ -574,17 +628,20 @@ pollState();
 
 async function onSwitchBackendMode() {
   const sel = document.getElementById("backendModeSel");
+  const ctxSel = document.getElementById("ctxSel");
   const target = sel.value;
-  if (target === stateInfo.mode) return;
+  const targetCtx = parseInt(ctxSel.value, 10) || 262144;
+  if (target === stateInfo.mode && targetCtx === stateInfo.max_context) return;
   sel.disabled = true;
+  ctxSel.disabled = true;
   document.getElementById("statusPill").textContent = "🔄 切换中...";
   document.getElementById("bootBanner").style.display = "block";
-  document.getElementById("bootTitle").textContent = "🔄 正在切换到 " + sel.options[sel.selectedIndex].text + "（约 15 秒）...";
+  document.getElementById("bootTitle").textContent = "🔄 正在切换到 " + sel.options[sel.selectedIndex].text + " · " + ctxSel.options[ctxSel.selectedIndex].text + "（约 15 秒）...";
   try {
     const r = await fetch("/api/switch_mode", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mode: target }),
+      body: JSON.stringify({ mode: target, max_ctx: targetCtx }),
     });
     const d = await r.json();
     if (!r.ok) alert("切换失败: " + (d.error || r.status));
