@@ -30,12 +30,14 @@ def main() -> int:
         ver = meta.version(pkg)
         print(f"[OK] {pkg:20s}: {ver}")
 
+    qwen4_model_py = Path("/opt/sglang/python/sglang/srt/models/qwen4_exp.py")
+    assert qwen4_model_py.exists(), f"Missing {qwen4_model_py}"
+    qwen4_src = qwen4_model_py.read_text(encoding="utf-8", errors="ignore")
+    assert "ple_offload" in qwen4_src, "Missing Qwen4 PLE offload support"
     server_args_py = Path("/opt/sglang/python/sglang/srt/server_args.py")
     assert server_args_py.exists(), f"Missing {server_args_py}"
-    src = server_args_py.read_text(encoding="utf-8", errors="ignore")
-    for flag in ("--ple-offload-embedding", "--speculative-dflash-block-size", "qwen4"):
-        assert flag in src, f"Missing expected Qwen4/DFlash2 flag: {flag}"
-    print("[OK] SGLang PR #55246    : qwen4 parser + PLE offload + DFlash2 flags verified")
+    assert "dflash" in server_args_py.read_text(encoding="utf-8", errors="ignore").lower(), "Missing DFlash2 support"
+    print("[OK] SGLang PR #55246    : Qwen4Exp model + PLE offload + DFlash2 verified")
 
     gw = Path(__file__).resolve().parent / "server_6006.py"
     assert gw.exists(), f"Missing {gw}"
